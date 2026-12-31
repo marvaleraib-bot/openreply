@@ -1,5 +1,9 @@
 import { createDMWorker } from "@/lib/queue/dm-worker";
-import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
+import {
+  recordWorkerDatabaseCheck,
+  recordWorkerHeartbeat,
+} from "@/lib/ops/worker-health";
+import { prisma } from "@/lib/db/client";
 import { reconcileComments } from "@/lib/polling/comment-reconciler";
 import { attachPendingNextReels } from "@/lib/automation/attach-next-reel";
 import os from "node:os";
@@ -31,7 +35,25 @@ async function heartbeat() {
 void heartbeat();
 const heartbeatTimer = setInterval(() => void heartbeat(), HEARTBEAT_INTERVAL_MS);
 
+// Piggybacks on the sweep, which is about to use the database anyway, so the
+// result costs no extra wake-ups. Read by /api/health/light.
+async function checkDatabase() {
+  let ok = true;
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+  } catch {
+    ok = false; // The sweep that follows hits and logs the same error.
+  }
+  try {
+    await recordWorkerDatabaseCheck({ ok, intervalMs: POLL_INTERVAL_MS });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.error("[DM Worker] Recording database check failed:", message);
+  }
+}
+
 async function poll() {
+  await checkDatabase();
   try {
     const attached = await attachPendingNextReels();
     if (attached.bound > 0 || attached.failedAccounts > 0) {

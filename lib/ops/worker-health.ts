@@ -1,6 +1,7 @@
 import { getRedisConnection } from "@/lib/queue/client";
 
 const WORKER_HEALTH_KEY = "health:worker:dm";
+const WORKER_DATABASE_KEY = "health:worker:database";
 const WORKER_ALERTS_KEY = "alerts:worker:dm";
 const WORKER_HEARTBEAT_TTL_SECONDS = 120;
 
@@ -70,6 +71,45 @@ export async function getWorkerHealth(): Promise<WorkerHealth> {
     heartbeat,
     ageMs,
   };
+}
+
+export interface WorkerDatabaseCheck {
+  ok: boolean;
+  /** How often the worker repeats the check, so a reader can tell a stale one. */
+  intervalMs: number;
+  checkedAt: string;
+}
+
+/**
+ * The worker's last verdict on the database, kept in Redis so an uptime monitor
+ * can learn about an outage without querying Postgres itself. On serverless
+ * Postgres every query keeps the compute awake, and a five-minute monitor alone
+ * is enough to stop it ever suspending.
+ */
+export async function recordWorkerDatabaseCheck(
+  check: Omit<WorkerDatabaseCheck, "checkedAt">
+) {
+  const payload: WorkerDatabaseCheck = {
+    ...check,
+    checkedAt: new Date().toISOString(),
+  };
+  await getRedisConnection().set(WORKER_DATABASE_KEY, JSON.stringify(payload));
+}
+
+export async function getWorkerDatabaseHealth(): Promise<{
+  healthy: boolean;
+  check: WorkerDatabaseCheck | null;
+}> {
+  const check = parseJson<WorkerDatabaseCheck>(
+    await getRedisConnection().get(WORKER_DATABASE_KEY)
+  );
+  if (!check) return { healthy: false, check: null };
+
+  // Two missed checks means the sweep itself has stopped, so an old "ok" no
+  // longer says anything about the database.
+  const ageMs = Date.now() - new Date(check.checkedAt).getTime();
+  const fresh = ageMs <= check.intervalMs * 2 + 5 * 60_000;
+  return { healthy: check.ok && fresh, check };
 }
 
 export async function recordWorkerAlert(alert: Omit<WorkerAlert, "createdAt">) {
